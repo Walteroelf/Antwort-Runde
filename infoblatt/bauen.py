@@ -88,6 +88,7 @@ b.k {{ font-weight: 400; color: var(--blau); }}   /* Hervorhebung durch Farbe st
       <li>Auf deinem Gerät die App öffnen, Seite <b class="k">Lehrer-Gerät</b>, Reiter <b class="k">Aufgaben</b>.</li>
       <li>Pro Aufgabe: Lesetext, Frage, auf Wunsch <b class="k">Bild</b> und <b class="k">deine eigene Stimme</b> als Vorlesung.</li>
       <li>Antwortart: Schreiben/Einsprechen, Text oder Aufnahme, nur Aufnahme. Dazu optional <b class="k">Foto</b> als Antwort.</li>
+      <li>Kinder dürfen auf Wunsch <b class="k">mehrere Antworten</b> schicken, jede erscheint einzeln bei dir.</li>
       <li>„Mehrere einfügen“ legt viele Aufgaben auf einmal an.</li>
           </ul></div>
   <div class="step"><h3><span class="nr">2</span>Kinder einladen</h3>

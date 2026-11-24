@@ -4,7 +4,11 @@
   const app = document.getElementById('app');
   const KID = 'ar.kid', ANS = 'ar.kid.ans';
   let me = AR.store.get(KID, null);              // {pid, name, room}
-  let A = AR.store.get(ANS, { round: '', answers: {}, drafts: {} });  // answers[taskId] = {text, ts, acked, audio}
+  // answers[taskId] = laufende Antwort {text, ts, acked, audio, img}; done[taskId] = schon abgeschlossene Antworten
+  // (mehrere Antworten pro Aufgabe); cur[taskId] = Nummer der laufenden Antwort; drafts[taskId] = Entwurfstext
+  const newA = round => ({ round: round || '', answers: {}, done: {}, cur: {}, drafts: {} });
+  let A = Object.assign(newA(), AR.store.get(ANS, {}));
+  const media = {};                              // 'task|nr' -> {r, ph}: Aufnahme und Foto abgeschlossener Antworten (nur im Speicher)
   const voice = {};                              // taskId -> {ts, url}: Vorlese-Aufnahme der Lehrkraft
   const asked = new Set();
   let vplay = null;
@@ -18,7 +22,7 @@
   const hashRoom = (AR.hashParams().get('r') || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
   const saveA = () => { A.touched = Date.now(); AR.store.set(ANS, A); };
   // Alte Entwürfe und Antworten verfallen nach 24 Stunden auf diesem iPad
-  if (A.touched && Date.now() - A.touched > 864e5) { A = { round: '', answers: {}, drafts: {} }; AR.store.del(ANS); AR.store.del(KID); me = null; }
+  if (A.touched && Date.now() - A.touched > 864e5) { A = newA(); AR.store.del(ANS); AR.store.del(KID); me = null; }
   addEventListener('pointerdown', () => { interacted = true; }, { once: true });
 
   /* ---------- Verbindung ---------- */
@@ -40,12 +44,15 @@
     if (d.t === 'end') { endRound(); return; }
     if (d.t === 'adopt' && d.pid && me) {   // Lehrkraft ordnet dieses iPad einem bekannten Kind zu
       me.pid = String(d.pid).slice(0, 20); me.name = String(d.name || me.name).slice(0, 40); AR.store.set(KID, me); showName();
+      // schon vorhandene Antworten dieses Kindes nicht überschreiben: bei mehreren Antworten ab der nächsten freien Nummer weiterzählen
+      if (d.next && typeof d.next === 'object') for (const tid in d.next) { const n = d.next[tid] | 0; if (n > (A.cur[tid] || 0)) { A.cur[tid] = n; } }
+      saveA();
       if (net) net.send({ t: 'hello', pid: me.pid, name: me.name });
       return;
     }
     if (d.t === 'state') {
       if (gate === 'wait') { gate = null; shownSig = ''; }
-      if (A.round !== d.round) { A = { round: d.round, answers: {}, drafts: {} }; for (const k in rec) delete rec[k]; for (const k in photo) delete photo[k]; saveA(); }
+      if (A.round !== d.round) { A = newA(d.round); for (const k in rec) delete rec[k]; for (const k in photo) delete photo[k]; for (const k in media) delete media[k]; saveA(); }
       const first = !st; st = d; askVoices(); render(first);
     } else if (d.t === 'taskimage') {
       if (timg[d.task]) URL.revokeObjectURL(timg[d.task].url);
@@ -56,14 +63,17 @@
       voice[d.task] = { ts: d.ts, url: URL.createObjectURL(new Blob([d.audio], { type: d.mime || 'audio/mp4' })) };
       const t = curTask(); if (t && t.id === d.task) updateReadBtn(t);
     } else if (d.t === 'ack') {
-      const a = A.answers[d.task]; if (a && a.ts === d.ts) { a.acked = true; saveA(); }
+      const nr = d.idx | 0, a = A.answers[d.task];
+      if (a && curNr(d.task) === nr && a.ts === d.ts) { a.acked = true; saveA(); }
+      else { const dn = (A.done[d.task] || []).find(x => x.idx === nr && x.ts === d.ts); if (dn) { dn.acked = true; saveA(); } }
       if (rec[d.task] && rec[d.task].ts === d.ts) rec[d.task].acked = true;
       if (st && curTask() && curTask().id === d.task) renderStatus();
     }
   }
   function endRound() {
     stopAll(); if (net) { net.close(); net = null; }
-    A = { round: '', answers: {}, drafts: {} }; AR.store.del(ANS); AR.store.del(KID);
+    A = newA(); AR.store.del(ANS); AR.store.del(KID);
+    for (const k in media) { const m = media[k]; [m.r, m.ph].forEach(x => { if (x) try { URL.revokeObjectURL(x.url); } catch (e) { /* egal */ } }); delete media[k]; }
     for (const k in rec) { try { URL.revokeObjectURL(rec[k].url); } catch (e) { /* egal */ } delete rec[k]; }
     for (const k in photo) { try { URL.revokeObjectURL(photo[k].url); } catch (e) { /* egal */ } delete photo[k]; }
     for (const k in timg) { try { URL.revokeObjectURL(timg[k].url); } catch (e) { /* egal */ } delete timg[k]; }
@@ -97,16 +107,33 @@
   }
   function hasVoice(t) { return !!(t && t.voice); }
   function voiceReady(t) { return hasVoice(t) && voice[t.id] && voice[t.id].ts === t.voice; }
+  const curNr = id => (A.cur && A.cur[id]) || 0;
+  function answered(id) { const a = A.answers[id]; return !!(a && (a.text || a.audio || a.img)) || (A.done[id] || []).length > 0; }
   function resendAll() {
     for (const id in A.answers) { const a = A.answers[id]; if (!a.acked) { if (rec[id]) rec[id].sent = false; if (photo[id]) photo[id].sent = false; sendAnswer(id); } }
+    for (const id in A.done) (A.done[id] || []).forEach(d => {
+      if (d.acked) return;
+      const m = media[id + '|' + d.idx] || {}; if (m.r) m.r.sent = false; if (m.ph) m.ph.sent = false;
+      sendRecord(id, d.idx, d, m.r, m.ph);
+    });
   }
-  function sendAnswer(id) {
-    const a = A.answers[id]; if (!a || !net) return;
-    const r = rec[id], ph = photo[id], withAudio = r && !r.sent; if (r) r.sent = true;   // Aufnahme nur einmal übertragen
-    net.send({ t: 'answer', pid: me.pid, name: me.name, round: A.round, task: id, text: a.text || '', ts: a.ts,
+  function sendRecord(id, nr, a, r, ph) {
+    if (!a || !net) return;
+    const withAudio = r && !r.sent; if (r) r.sent = true;   // Aufnahme nur einmal übertragen
+    net.send({ t: 'answer', pid: me.pid, name: me.name, round: A.round, task: id, idx: nr, text: a.text || '', ts: a.ts,
       audio: withAudio ? r.buf : null, mime: r ? r.mime : '', dropAudio: !r,
       image: ph && !ph.sent ? ph.buf : null, imgMime: 'image/jpeg', dropImage: !ph });
     if (ph) ph.sent = true;
+  }
+  function sendAnswer(id) { sendRecord(id, curNr(id), A.answers[id], rec[id], photo[id]); }
+  // Mehrere Antworten: diese Antwort abschließen und eine neue, leere beginnen
+  function finishAnswer(t) {
+    const id = t.id, a = A.answers[id]; if (!a) return;
+    const nr = curNr(id);
+    (A.done[id] = A.done[id] || []).push({ idx: nr, text: a.text, ts: a.ts, acked: a.acked, audio: a.audio, img: a.img });
+    if (rec[id] || photo[id]) media[id + '|' + nr] = { r: rec[id], ph: photo[id] };
+    delete rec[id]; delete photo[id];
+    delete A.answers[id]; A.drafts[id] = ''; A.cur[id] = nr + 1; saveA();
   }
 
   /* ---------- Aufgaben ---------- */
@@ -123,7 +150,7 @@
     if (!st) { app.innerHTML = '<div class="warten"><div class="bild">' + AR.icon('hourglass') + '</div><h2>Ich verbinde …</h2></div>'; return; }
     const t = curTask();
     if (!t) { stopAll(); shownId = null; shownSig = ''; app.innerHTML = '<div class="warten"><div class="bild">' + AR.icon('hourglass') + '</div><h2>Gleich geht es los.</h2><p class="muted" style="margin:0">Warte, bis die Aufgabe kommt.</p></div>'; return; }
-    const sig = [t.id, t.text, t.q, t.mode, t.image, t.photo, t.voice, st.pace, st.tasks.length, st.autoSend, st.speech].join('\u0001');
+    const sig = [t.id, t.text, t.q, t.mode, t.image, t.photo, t.voice, t.multi, st.pace, st.tasks.length, st.autoSend, st.speech].join('\u0001');
     if (!force && sig === shownSig) return;
     const newTask = t.id !== shownId;
     shownSig = sig; shownId = t.id;
@@ -139,7 +166,7 @@
     const nav = (id, ic, dis, lbl) => '<button class="rundknopf klein" id="' + id + '" aria-label="' + lbl + '"' + (dis ? ' disabled' : '') + '>' + AR.icon(ic) + '</button>';
     let h = '<div class="fortschritt">' + (self && n > 1 ? nav('bPrev', 'left', i < 1, 'Zurück') : '') +
       '<b class="grow">Aufgabe ' + (i + 1) + ' von ' + n + '</b><div class="punkte">' +
-      st.tasks.map((x, k) => '<i class="punkt ' + (k === i ? 'jetzt' : (A.answers[x.id] && (A.answers[x.id].text || A.answers[x.id].audio || A.answers[x.id].img) ? 'fertig' : '')) + '"></i>').join('') + '</div>' +
+      st.tasks.map((x, k) => '<i class="punkt ' + (k === i ? 'jetzt' : (answered(x.id) ? 'fertig' : '')) + '"></i>').join('') + '</div>' +
       (self && n > 1 ? nav('bNext', 'right', i >= n - 1, 'Weiter') : '') + '</div>';
     h += '<div class="bildschirm' + (none ? ' nur-lesen' : '') + '"><section class="s-frage"><div class="tresen aufgabe-karte">' + (t.text ? '<p class="t">' + AR.esc(t.text) + '</p>' : '') + (t.image ? '<div id="tImg" class="aufgabe-bild"></div>' : '') + (t.q ? '<p class="q">' + AR.esc(t.q) + '</p>' : '') + '</div>';
     if (hasVoice(t) || (AR.tts.ok && (t.text || t.q))) h += '<button class="grossknopf" id="bRead"></button>';
@@ -152,13 +179,19 @@
         (mode !== 'text' ? '<div class="aufnahme-box' + (mode === 'audio' && !t.photo ? ' voll' : '') + '" id="recBox"></div>' : '') +
         (t.photo ? '<div class="aufnahme-box" id="photoBox"></div>' : '') + '</div>';
     }
-    h += '<div id="sendSt"></div>' + (st.autoSend ? '' : '<button class="grossknopf weiter" id="bSend">' + AR.icon('send') + 'Abschicken</button>') + '</section></div>';
+    h += '<div id="sendSt"></div>' + (st.autoSend ? (t.multi ? '<button class="grossknopf leise" id="bMore">' + AR.icon('plus') + 'Weitere Antwort</button>' : '') : '<button class="grossknopf weiter" id="bSend">' + AR.icon('send') + 'Abschicken</button>') + '</section></div>';
     }
     app.innerHTML = h;
     const ta = document.getElementById('ans'); if (ta) { ta.value = draft; ta.oninput = () => { A.drafts[t.id] = ta.value; saveA(); if (st.autoSend) autoSoon(t); }; }
     const bRead = document.getElementById('bRead'); if (bRead) bRead.onclick = () => toggleRead(t);
     const bTalk = document.getElementById('bTalk'); if (bTalk) bTalk.onclick = () => toggleTalk(ta, bTalk);
     const bs = document.getElementById('bSend'); if (bs) bs.onclick = () => submit(t);
+    const bm = document.getElementById('bMore');
+    if (bm) bm.onclick = () => {
+      flushAuto(); const a = A.answers[t.id];
+      if (!a || !(a.text || a.audio || a.img)) { alert('Schreibe erst etwas, dann kannst du eine weitere Antwort beginnen.'); return; }
+      finishAnswer(t); render(true);
+    };
     if (document.getElementById('recBox')) renderRec(t);
     if (document.getElementById('photoBox')) renderPhoto(t);
     fillTaskImg(t);
@@ -190,12 +223,25 @@
 
   function renderStatus() {
     const el = document.getElementById('sendSt'), t = curTask(); if (!el || !t) return;
-    const a = A.answers[t.id];
-    if (st.autoSend) {
-      el.innerHTML = !a ? '<p class="muted klein hinweis-klein">Deine Lehrkraft sieht deine Antwort sofort. Du musst nichts abschicken.</p>' : a.acked ? '<div class="meldung gut">' + AR.icon('check') + 'Deine Lehrkraft sieht deine Antwort.</div>' : '<div class="meldung warte">' + AR.icon('hourglass') + 'Wird gesendet …</div>';
+    const a = A.answers[t.id], done = A.done[t.id] || [], nd = done.length, allAck = done.every(d => d.acked);
+    const ok = txt => '<div class="meldung gut">' + AR.icon('check') + txt + '</div>';
+    const wait = txt => '<div class="meldung warte">' + AR.icon('hourglass') + txt + '</div>';
+    if (t.multi) {   // mehrere Antworten pro Kind
+      const cnt = nd + (nd === 1 ? ' Antwort' : ' Antworten');
+      if (st.autoSend) {
+        el.innerHTML = a ? (a.acked ? ok('Deine Lehrkraft sieht deine Antwort.') : wait('Wird gesendet …'))
+          : nd ? (allAck ? ok(cnt + ' bei deiner Lehrkraft.') : wait('Wird gesendet …'))
+          : '<p class="muted klein hinweis-klein">Deine Lehrkraft sieht deine Antwort sofort. Mit „Weitere Antwort“ beginnst du eine neue.</p>';
+      } else {
+        el.innerHTML = nd ? (allAck ? ok(cnt + ' geschickt. Du kannst noch eine schreiben.') : wait('Wird gesendet …')) : '';
+      }
       return;
     }
-    el.innerHTML = !a ? '' : a.acked ? '<div class="meldung gut">' + AR.icon('check') + 'Geschickt. Deine Lehrkraft hat es bekommen.</div>' : '<div class="meldung warte">' + AR.icon('hourglass') + 'Wird gesendet …</div>';
+    if (st.autoSend) {
+      el.innerHTML = !a ? '<p class="muted klein hinweis-klein">Deine Lehrkraft sieht deine Antwort sofort. Du musst nichts abschicken.</p>' : a.acked ? ok('Deine Lehrkraft sieht deine Antwort.') : wait('Wird gesendet …');
+      return;
+    }
+    el.innerHTML = !a ? '' : a.acked ? ok('Geschickt. Deine Lehrkraft hat es bekommen.') : wait('Wird gesendet …');
     const b = document.getElementById('bSend'); if (b && a) b.innerHTML = AR.icon('send') + 'Nochmal abschicken';
   }
 
@@ -307,8 +353,9 @@
     if (!text && !r && !ph) { alert('Schreibe etwas, nimm etwas auf oder mach ein Foto.'); return; }
     const ts = Date.now();
     A.answers[t.id] = { text, ts, acked: false, audio: !!r, img: !!ph }; if (r) { r.ts = ts; r.acked = false; }
-    saveA(); sendAnswer(t.id); renderStatus();
-    
+    saveA(); sendAnswer(t.id);
+    if (t.multi) { finishAnswer(t); render(true); return; }   // neue, leere Antwort beginnen
+    renderStatus();
     if (st.pace === 'self' && curIdx() < st.tasks.length - 1) setTimeout(() => { if (curTask() && curTask().id === t.id) { ownIdx++; render(true); } }, 900);
   }
 

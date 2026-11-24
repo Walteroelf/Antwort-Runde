@@ -22,7 +22,7 @@
   let host = null, takenTries = 0;
   let view = 'aufgaben', openTask = null, vi = Math.max(0, S.current), openAns = new Set(), fresh = null, pendingDraw = false;
 
-  function newTask() { return { id: AR.rid(6), text: '', q: '', mode: 'text', voice: 0, image: 0, photo: false }; }
+  function newTask() { return { id: AR.rid(6), text: '', q: '', mode: 'text', voice: 0, image: 0, photo: false, multi: true }; }
   function save() { AR.store.set(KEY, S); }
   const MODES = { text: 'Text', both: 'Text oder Aufnahme', audio: 'Aufnahme', none: 'Nur lesen' };
 
@@ -85,7 +85,17 @@
   function pushSoon() { clearTimeout(pushTimer); pushTimer = setTimeout(broadcast, 350); }
   function studentUrl() { const u = new URL('schueler.html', location.href); return u.origin + u.pathname + AR.netQuery + '#r=' + S.room; }
   function preview(t) { const s = (t.q || t.text || '').replace(/\s+/g, ' ').trim(); return s || ''; }
-  function nAnswers(id) { return Object.keys(S.answers[id] || {}).length; }
+  // Mehrere Antworten pro Kind: Schlüssel "pid" für die erste, "pid~1", "pid~2" … für weitere
+  const pidOf = k => String(k).split('~')[0];
+  const akey = (pid, n) => n > 0 ? pid + '~' + n : pid;
+  const nrOf = k => { const m = String(k).split('~')[1]; return m ? (m | 0) : 0; };
+  function nAnswers(id) { return Object.keys(S.answers[id] || {}).length; }           // Anzahl Antworten
+  function respondents(id) { return new Set(Object.keys(S.answers[id] || {}).map(pidOf)); }   // Kinder, die geantwortet haben
+  function nextNr(pid) {   // pro Aufgabe die nächste freie Antwort-Nummer dieses Kindes (für Aufgaben mit mehreren Antworten)
+    const out = {};
+    S.tasks.forEach(t => { if (!t.multi) return; const L = S.answers[t.id] || {}; let n = 0; while (L[akey(pid, n)]) n++; if (n) out[t.id] = n; });
+    return out;
+  }
   function total() { return S.tasks.reduce((n, t) => n + nAnswers(t.id), 0); }
   function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
   function audioUrl(key) { if (!urls.has(key)) urls.set(key, URL.createObjectURL(audio.get(key).blob)); return urls.get(key); }
@@ -126,24 +136,29 @@
   // Gleiches Kind, neue Gerätekennung (z. B. Browserdaten gelöscht): neue Kennung wird der alten zugeordnet
   function adoptInto(newPid, oldPid) {
     const w = pending.get(newPid); if (!w || !S.pupils[oldPid]) return;
-    w.conn.send({ t: 'adopt', pid: oldPid, name: S.pupils[oldPid].name });
+    w.conn.send({ t: 'adopt', pid: oldPid, name: S.pupils[oldPid].name, next: nextNr(oldPid) });
     pending.delete(newPid); drawHead(); drawKinder();
   }
   function mergePupils(b, a) {
     if (b === a || !S.pupils[b] || !S.pupils[a]) return;
     S.tasks.forEach(t => {
-      const L = S.answers[t.id]; if (!L || !L[b]) return;
-      const kb = t.id + '|' + b, ka = t.id + '|' + a;
-      if (!L[a] || L[b].ts > L[a].ts) {
-        dropMedia(ka); L[a] = L[b];
-        const au = audio.get(kb), im = ansImg.get(kb);
-        if (au) { audio.set(ka, au); idb.put(S.round + '|' + ka, au); }
-        if (im) { ansImg.set(ka, im); idb.put(S.round + '|img|' + ka, im); }
-      }
-      delete L[b]; dropMedia(kb);
+      const L = S.answers[t.id]; if (!L) return;
+      Object.keys(L).filter(k => pidOf(k) === b).sort((x, y) => nrOf(x) - nrOf(y)).forEach(kb0 => {
+        const r = L[kb0], kb = t.id + '|' + kb0;
+        let ka0 = a;                                              // eine Antwort pro Aufgabe: die neuere gewinnt
+        if (t.multi) { let n = 0; while (L[akey(a, n)]) n++; ka0 = akey(a, n); }   // mehrere: ab der nächsten freien Nummer
+        const ka = t.id + '|' + ka0;
+        if (!L[ka0] || r.ts > L[ka0].ts) {
+          dropMedia(ka); L[ka0] = r; r.idx = nrOf(ka0);
+          const au = audio.get(kb), im = ansImg.get(kb);
+          if (au) { audio.set(ka, au); idb.put(S.round + '|' + ka, au); }
+          if (im) { ansImg.set(ka, im); idb.put(S.round + '|img|' + ka, im); }
+        }
+        delete L[kb0]; dropMedia(kb);
+      });
     });
     if (!(S.names[a] || '').trim() && (S.names[b] || '').trim()) S.names[a] = S.names[b];
-    conns.forEach((pid, c) => { if (pid === b) { c.send({ t: 'adopt', pid: a, name: S.pupils[a].name }); conns.set(c, a); online.add(a); } });
+    conns.forEach((pid, c) => { if (pid === b) { c.send({ t: 'adopt', pid: a, name: S.pupils[a].name, next: nextNr(a) }); conns.set(c, a); online.add(a); } });
     online.delete(b); delete S.pupils[b]; delete S.names[b];
     save(); drawHead(); redrawAll();
   }
@@ -164,18 +179,19 @@
       const v = voices.get(d.task);
       if (v) v.blob.arrayBuffer().then(buf => c.send({ t: 'taskaudio', task: d.task, ts: v.ts, audio: buf, mime: v.blob.type || 'audio/mp4' }));
     } else if (d.t === 'answer' && d.pid && d.task && conns.get(c) === d.pid) {
-      const ack = () => c.send({ t: 'ack', task: d.task, ts: d.ts });
+      const nr = Number.isInteger(d.idx) && d.idx > 0 && d.idx < 50 ? d.idx : 0;   // Nummer der Antwort
+      const ack = () => c.send({ t: 'ack', task: d.task, ts: d.ts, idx: nr });
       if (d.round !== S.round || !S.tasks.some(t => t.id === d.task)) { ack(); return; }
       const pid = d.pid;
       if (!S.pupils[pid]) S.pupils[pid] = { name: String(d.name || pid).slice(0, 40) };
       S.pupils[pid].last = Date.now();
-      const key = d.task + '|' + pid;
-      const prev = (S.answers[d.task] || {})[pid];
+      const ak = akey(pid, nr), key = d.task + '|' + ak;
+      const prev = (S.answers[d.task] || {})[ak];
       if (prev && prev.ts > d.ts) { ack(); return; }
       const newAudio = !!(d.audio && (d.audio.byteLength || d.audio.size)), newImg = !!(d.image && (d.image.byteLength || d.image.size));
       const keepAudio = !!(prev && prev.audio && !d.dropAudio), keepImg = !!(prev && prev.img && !d.dropImage);
       if (!String(d.text || '').trim() && !newAudio && !newImg && !keepAudio && !keepImg) {
-        if (S.answers[d.task]) delete S.answers[d.task][pid];
+        if (S.answers[d.task]) delete S.answers[d.task][ak];
         dropMedia(key); save(); ack(); scheduleDraw(); return;
       }
       if (!keepAudio && !newAudio) { audio.delete(key); idb.del(S.round + '|' + key); if (urls.has(key)) { URL.revokeObjectURL(urls.get(key)); urls.delete(key); } }
@@ -190,7 +206,7 @@
         if (urls.has(key + '|img')) { URL.revokeObjectURL(urls.get(key + '|img')); urls.delete(key + '|img'); }
         ansImg.set(key, { blob }); idb.put(S.round + '|img|' + key, { blob });
       }
-      (S.answers[d.task] = S.answers[d.task] || {})[pid] = { text: String(d.text || '').slice(0, 5000), audio: newAudio || keepAudio, img: newImg || keepImg, mime: d.mime || '', ts: d.ts || Date.now() };
+      (S.answers[d.task] = S.answers[d.task] || {})[ak] = { idx: nr, text: String(d.text || '').slice(0, 5000), audio: newAudio || keepAudio, img: newImg || keepImg, mime: d.mime || '', ts: d.ts || Date.now() };
       if (!prev) fresh = key;
       save(); ack(); scheduleDraw();
     }
@@ -335,14 +351,14 @@
       '<option value="both">Text oder Sprachaufnahme</option>' +
       '<option value="audio">nur Sprachaufnahme</option>' +
       '<option value="none">gar nicht (nur lesen und hören)</option></select></label>' +
-      '<div class="stimme"></div><div class="stimme bildblock"></div><div class="stimme fotoblock"></div>' +
+      '<div class="stimme"></div><div class="stimme bildblock"></div><div class="stimme fotoblock"></div><div class="stimme multiblock"></div>' +
       '<div class="reihe"><button class="mittelknopf primaer" data-a="show">' + AR.icon('play') + 'Jetzt zeigen</button><span class="platz"></span>' +
       '<button class="mittelknopf klein" data-a="up" aria-label="Nach oben">' + AR.icon('up') + '</button>' +
       '<button class="mittelknopf klein" data-a="down" aria-label="Nach unten">' + AR.icon('down') + '</button>' +
       '<button class="mittelknopf klein warnung" data-a="del">' + AR.icon('trash') + 'Löschen</button></div>';
     e.querySelector('[data-f=text]').value = t.text; e.querySelector('[data-f=q]').value = t.q; e.querySelector('[data-f=mode]').value = t.mode || 'text';
     drawVoice(e.querySelector('.stimme'), t); drawImageBlock(e.querySelector('.bildblock'), t);
-    if (t.mode === 'none') e.querySelector('.fotoblock').hidden = true; else drawPhotoBlock(e.querySelector('.fotoblock'), t);
+    if (t.mode === 'none') { e.querySelector('.fotoblock').hidden = true; e.querySelector('.multiblock').hidden = true; } else { drawPhotoBlock(e.querySelector('.fotoblock'), t); drawMultiBlock(e.querySelector('.multiblock'), t); }
     e.oninput = e.onchange = ev => {
       const f = ev.target.dataset.f; if (!f) return;
       t[f] = ev.target.value; save(); pushSoon();
@@ -388,6 +404,17 @@
       try { const blob = await AR.shrinkImage(f, 1400, 0.85), ts = Date.now(); images.set(t.id, { blob, ts }); idb.put('i|' + t.id, { blob, ts }); t.image = ts; save(); broadcast(); drawTasks(); }
       catch (e) { alert('Das Bild konnte nicht gelesen werden.'); }
     });
+  }
+  function drawMultiBlock(box, t) {
+    box.innerHTML = '';
+    const lab = el('label', 'schalter', '<input type="checkbox"> Mehrere Antworten pro Kind erlauben'); const cb = lab.querySelector('input'); cb.checked = !!t.multi;
+    box.appendChild(lab);
+    const h = el('div'); box.appendChild(h);
+    const upd = () => hint(h, 'ok', t.multi
+      ? '<b>Mehrere Antworten:</b> Jedes Mal, wenn ein Kind „Abschicken“ tippt (bei „sofort übertragen“: „Weitere Antwort“), erscheint bei dir eine eigene Antwort. Nichts wird überschrieben.'
+      : '<b>Eine Antwort:</b> Schickt ein Kind nochmal ab, ersetzt die neue Antwort die alte.');
+    cb.onchange = () => { t.multi = cb.checked; save(); pushSoon(); upd(); };
+    upd();
   }
   function drawPhotoBlock(box, t) {
     box.innerHTML = '';
@@ -453,12 +480,13 @@
 
   function renderAnswers(taskId, box, newestFirst) {
     const list = S.answers[taskId] || {};
-    const ids = Object.keys(list).sort(newestFirst ? (a, b) => list[b].ts - list[a].ts : byLabel);
+    const ids = Object.keys(list).sort(newestFirst ? (a, b) => list[b].ts - list[a].ts : (a, b) => byLabel(pidOf(a), pidOf(b)) || nrOf(a) - nrOf(b));
     if (!ids.length) { box.appendChild(el('p', 'leer', 'Noch keine Antworten.')); return; }
-    ids.forEach(pid => {
-      const a = list[pid], key = taskId + '|' + pid;
+    const per = {}; ids.forEach(k => { per[pidOf(k)] = (per[pidOf(k)] || 0) + 1; });
+    ids.forEach(ak => {
+      const a = list[ak], pid = pidOf(ak), key = taskId + '|' + ak;
       const r = el('div', 'antwort' + (fresh === key ? ' neu' : ''));
-      r.innerHTML = '<div class="wer"><i style="background:' + AR.colorOf(pid) + '"></i>' + AR.esc(label(pid)) + '<span class="zeit">' + AR.fmtTime(a.ts) + '</span></div>';
+      r.innerHTML = '<div class="wer"><i style="background:' + AR.colorOf(pid) + '"></i>' + AR.esc(label(pid)) + (per[pid] > 1 ? '<span class="marke">Antwort ' + (nrOf(ak) + 1) + '</span>' : '') + '<span class="zeit">' + AR.fmtTime(a.ts) + '</span></div>';
       if (a.text) {
         r.appendChild(el('p', 'text', AR.esc(a.text)));
         if (AR.tts.ok) { const b = el('button', 'mittelknopf klein', AR.icon('speaker') + 'Vorlesen'); b.style.justifySelf = 'start'; b.onclick = () => AR.tts.speak(a.text, S.rate); r.appendChild(b); }
@@ -529,13 +557,13 @@
       A.appendChild(el('p', 'leer', 'Die Kinder lesen oder hören nur. Bei dieser Aufgabe wird nichts geantwortet.'));
       fresh = null; return;
     }
-    const k = nAnswers(t.id), N = Object.keys(S.pupils).length;
-    const kopf = el('div', 'abschnitt-kopf', '<h2>Antworten zu Aufgabe ' + (vi + 1) + '</h2><span class="marke ' + (N && k >= N ? 'gut' : '') + '">' + k + ' von ' + N + '</span>');
+    const resp = respondents(t.id), k = resp.size, m = nAnswers(t.id), N = Object.keys(S.pupils).length;
+    const kopf = el('div', 'abschnitt-kopf', '<h2>Antworten zu Aufgabe ' + (vi + 1) + '</h2><span class="marke ' + (N && k >= N ? 'gut' : '') + '">' + k + ' von ' + N + '</span>' + (m > k ? '<span class="marke">' + m + ' Antworten</span>' : ''));
     kopf.appendChild(nameToggle());
     A.appendChild(kopf);
     if (N) {
       const bal = el('div', 'balken', '<i style="width:' + Math.round(100 * Math.min(k, N) / N) + '%"></i>'); A.appendChild(bal);
-      const open = Object.keys(S.pupils).filter(pid => !(S.answers[t.id] || {})[pid]).sort(byLabel);
+      const open = Object.keys(S.pupils).filter(pid => !resp.has(pid)).sort(byLabel);
       if (open.length && k) {
         const w = el('div', 'chips'); w.appendChild(el('span', 'muted klein', 'Noch offen:'));
         open.forEach(pid => w.appendChild(el('span', 'chip', '<i style="background:' + AR.colorOf(pid) + '"></i>' + AR.esc(label(pid)))));
@@ -555,9 +583,9 @@
     const N = Object.keys(S.pupils).length;
     S.tasks.forEach((t, i) => {
       const id = t.id, open = openAns.has(id), row = el('div', 'zeile' + (open ? ' offen' : ''));
-      const p = preview(t), k = nAnswers(id);
+      const p = preview(t), k = respondents(id).size, m = nAnswers(id);
       const head = el('button', 'kopfzeile', '<span class="nr">' + (i + 1) + '</span><span class="vorschau' + (p ? '' : ' leer') + '">' + AR.esc(p || 'Leere Aufgabe') + '</span>' +
-        (t.mode === 'none' ? '<span class="marke">keine Antwort</span>' : '<span class="marke ' + (N && k >= N ? 'gut' : '') + '">' + k + ' von ' + N + '</span>') + '<span class="dreh">' + AR.icon('down') + '</span>');
+        (t.mode === 'none' ? '<span class="marke">keine Antwort</span>' : '<span class="marke ' + (N && k >= N ? 'gut' : '') + '">' + k + ' von ' + N + (m > k ? ' · ' + m + ' Antworten' : '') + '</span>') + '<span class="dreh">' + AR.icon('down') + '</span>');
       head.onclick = () => { open ? openAns.delete(id) : openAns.add(id); drawAus(); };
       row.appendChild(head);
       if (open) { const inh = el('div', 'inhalt'); renderAnswers(id, inh, false); row.appendChild(inh); }
@@ -580,7 +608,7 @@
   async function exportTasks() {
     const out = { app: 'antwort-runde', version: 1, exported: new Date().toISOString(), tasks: [] };
     for (const t of S.tasks) {
-      const o = { text: t.text, q: t.q, mode: t.mode, photo: !!t.photo };
+      const o = { text: t.text, q: t.q, mode: t.mode, photo: !!t.photo, multi: !!t.multi };
       const im = t.image && images.get(t.id); if (im) o.image = await blobToUrl(im.blob);
       const v = t.voice && voices.get(t.id); if (v) o.voice = await blobToUrl(v.blob);
       out.tasks.push(o);
@@ -609,7 +637,7 @@
       if (!o || typeof o !== 'object') return;
       const t = newTask();
       t.text = String(o.text || '').slice(0, 20000); t.q = String(o.q || '').slice(0, 5000);
-      t.mode = ['text', 'both', 'audio', 'none'].includes(o.mode) ? o.mode : 'text'; t.photo = !!o.photo && t.mode !== 'none';
+      t.mode = ['text', 'both', 'audio', 'none'].includes(o.mode) ? o.mode : 'text'; t.photo = !!o.photo && t.mode !== 'none'; t.multi = !!o.multi && t.mode !== 'none';
       const ib = urlToBlob(o.image, /^image\/(jpeg|png|webp|gif)$/i);
       if (ib) { const ts = Date.now(); images.set(t.id, { blob: ib, ts }); idb.put('i|' + t.id, { blob: ib, ts }); t.image = ts; }
       const vb = urlToBlob(o.voice, /^audio\/(mp4|mpeg|webm|ogg|wav|x-wav|x-m4a|aac)$/i);
@@ -624,7 +652,7 @@
     S.tasks.forEach((t, i) => {
       out += '=== Aufgabe ' + (i + 1) + ' ===\n' + (t.text ? t.text + '\n' : '') + (t.q ? t.q + '\n' : '') + '\n';
       const l = S.answers[t.id] || {};
-      Object.keys(l).sort((a, b) => label(a, nm).localeCompare(label(b, nm), 'de')).forEach(pid => { out += label(pid, nm) + ': ' + (l[pid].text || '') + (l[pid].audio ? ' [Sprachaufnahme]' : '') + (l[pid].img ? ' [Foto]' : '') + '\n'; });
+      Object.keys(l).sort((a, b) => label(pidOf(a), nm).localeCompare(label(pidOf(b), nm), 'de') || nrOf(a) - nrOf(b)).forEach(ak => { out += label(pidOf(ak), nm) + (nrOf(ak) ? ' (Antwort ' + (nrOf(ak) + 1) + ')' : '') + ': ' + (l[ak].text || '') + (l[ak].audio ? ' [Sprachaufnahme]' : '') + (l[ak].img ? ' [Foto]' : '') + '\n'; });
       out += '\n';
     });
     AR.download('antworten-' + stamp() + '.txt', out, 'text/plain;charset=utf-8');
@@ -633,7 +661,7 @@
     const q = s => '"' + String(s == null ? '' : s).replace(/"/g, '""') + '"';
     const pids = Object.keys(S.pupils).sort(byLabel);
     const rows = [['Kind'].concat(S.tasks.map((t, i) => 'Aufgabe ' + (i + 1) + ': ' + (t.q || t.text || '').replace(/\s+/g, ' ').slice(0, 60)))];
-    pids.forEach(pid => rows.push([label(pid, nm)].concat(S.tasks.map(t => { const a = (S.answers[t.id] || {})[pid]; return a ? (a.text || '') + (a.audio ? ' [Sprachaufnahme]' : '') + (a.img ? ' [Foto]' : '') : ''; }))));
+    pids.forEach(pid => rows.push([label(pid, nm)].concat(S.tasks.map(t => { const L = S.answers[t.id] || {}; return Object.keys(L).filter(k => pidOf(k) === pid).sort((x, y) => nrOf(x) - nrOf(y)).map(k => (L[k].text || '') + (L[k].audio ? ' [Sprachaufnahme]' : '') + (L[k].img ? ' [Foto]' : '')).join(' | '); }))));
     AR.download('antworten-' + stamp() + '.csv', '﻿' + rows.map(r => r.map(q).join(';')).join('\n'), 'text/csv;charset=utf-8');
   }
 
