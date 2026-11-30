@@ -284,3 +284,7 @@ body.kidpage { height: 100vh; height: 100dvh; display: flex; flex-direction: col
 .antwort img.foto { max-width: min(100%, 320px); max-height: 240px; border-radius: var(--rundung); border: var(--rand-breite) solid var(--linie); cursor: zoom-in; justify-self: start; }
 .antwort .zeit { margin-left: auto; }
 @media (max-height: 640px) { .kidpage .kind { margin-top: 12px; } }
+
+/* Speicherschutz (Lehrer-Gerät) */
+.fremd { max-width: 620px; margin: 15vh auto 0; display: grid; gap: var(--a-2); text-align: center; }
+.speicherfehler { position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 20; padding: var(--a-2); border-radius: var(--rundung); border: var(--rand-breite) solid var(--orange); background: var(--orange); color: var(--dunkelblau); }

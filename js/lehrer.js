@@ -5,7 +5,14 @@
   const $ = id => document.getElementById(id);
   const KEY = 'ar.teacher.' + (AR.NET === 'bc' ? 'bc' : 'p');
   const defaults = () => ({ room: AR.genCode(4), round: AR.rid(6), tasks: [], current: -1, pace: 'live', rate: 0.9, autoRead: true, names: {}, showNames: false, autoSend: false, speech: false, join: 'open', expire: 24, pupils: {}, answers: {} });
-  const stored = AR.store.get(KEY, {});
+  /* Speicherschutz: Nur das zuletzt geöffnete Lehrer-Fenster darf speichern. Sonst überschreibt ein älteres
+     Fenster mit seinem alten Stand die neuen Aufgaben. Erst den Besitz anmelden, dann den Stand lesen.
+     Der Schlüssel '.v2' sorgt dafür, dass Fenster mit der früheren Version nichts mehr überschreiben können. */
+  const SKEY = KEY + '.v2', OWNER = KEY + '.fenster', myWindow = AR.rid(12);
+  let active = true;
+  AR.store.set(OWNER, myWindow);
+  const isOwner = () => { const o = AR.store.get(OWNER, null); return o === null || o === myWindow; };
+  const stored = AR.store.get(SKEY, null) || AR.store.get(KEY, {});
   let S = Object.assign(defaults(), stored);
   if (stored.round && stored.expire === undefined) S.expire = 0;   // bestehende Installation: nichts löschen, was bisher blieb
   if (!S.tasks.length) S.tasks.push(newTask());
@@ -23,7 +30,39 @@
   let view = 'aufgaben', openTask = null, vi = Math.max(0, S.current), openAns = new Set(), fresh = null, pendingDraw = false;
 
   function newTask() { return { id: AR.rid(6), text: '', q: '', mode: 'text', voice: 0, image: 0, photo: false, multi: true }; }
-  function save() { AR.store.set(KEY, S); }
+  function save() {
+    if (!active) return;
+    if (!isOwner()) { deactivate(); return; }
+    showSaveError(!AR.store.set(SKEY, S));
+  }
+  function showSaveError(on) {
+    let b = $('saveErr');
+    if (!on) { if (b) b.remove(); return; }
+    if (b) return;
+    b = document.createElement('div'); b.id = 'saveErr'; b.className = 'speicherfehler'; b.setAttribute('role', 'alert');
+    b.textContent = 'Speichern klappt gerade nicht. Sichere deine Aufgaben („Aufgaben sichern“) und prüfe, ob du privat surfst oder der Speicher voll ist.';
+    document.body.appendChild(b);
+  }
+  // Ein neueres Fenster hat übernommen: dieses hier hört auf zu speichern und zu verbinden
+  function deactivate() {
+    if (!active) return; active = false;
+    clearTimeout(pushTimer); if (vrec) stopVRec(true);
+    conns.forEach((pid, c) => c.close()); conns.clear(); online.clear(); pending.clear();
+    if (host) { host.close(); host = null; }
+    AR.tts.stop();
+    document.querySelectorAll('dialog[open]').forEach(d => d.close());
+    document.querySelectorAll('audio').forEach(a => a.pause());
+    document.querySelector('main').hidden = true; document.querySelector('header').hidden = true;
+    const o = document.createElement('div'); o.className = 'fremd';
+    o.innerHTML = '<h2>In einem anderen Fenster geöffnet</h2><p>Die Antwort-Runde läuft jetzt in einem neueren Fenster. Damit nichts überschrieben wird, speichert dieses Fenster nicht mehr. Du kannst es schließen.</p>';
+    const btn = document.createElement('button'); btn.className = 'grossknopf'; btn.textContent = 'Hier weiterarbeiten'; btn.onclick = () => location.reload();
+    o.appendChild(btn); document.body.appendChild(o);
+  }
+  function checkOwner() { if (active && !isOwner()) deactivate(); }
+  addEventListener('storage', e => { if (e.key === OWNER) checkOwner(); });
+  addEventListener('focus', checkOwner);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkOwner(); });
+  addEventListener('pageshow', e => { if (e.persisted) location.reload(); });   // aus dem Zwischenspeicher: frisch laden
   const MODES = { text: 'Text', both: 'Text oder Aufnahme', audio: 'Aufnahme', none: 'Nur lesen' };
 
   /* ---------- Audio-Ablage (IndexedDB, mit Notlösung im Speicher) ---------- */
@@ -102,6 +141,7 @@
 
   /* ---------- Verbindung ---------- */
   function startHost() {
+    if (!active) return;
     if (host) host.close();
     host = AR.hostRoom(S.room, {
       onStatus(s) {
@@ -113,7 +153,7 @@
       onOpen() { takenTries = 0; },
       onTaken() {
         netState = 'Code noch belegt …'; drawHead();
-        if (++takenTries > 6) { takenTries = 0; S.room = AR.genCode(4); save(); drawHead(); }
+        if (++takenTries > 15) { takenTries = 0; S.room = AR.genCode(4); save(); drawHead(); }
         setTimeout(startHost, 4000);
       },
       onConn(c) {
@@ -296,7 +336,7 @@
       : '<b>Nur Pseudonyme</b> wie „Blauer Falke 42“. Ohne deine Namenstabelle lässt sich die Datei keinem Kind zuordnen.');
   }
   function purge() {
-    if (!S.expire) return;
+    if (!active || !isOwner() || !S.expire) return;
     const cut = Date.now() - S.expire * 3600e3; let ch = false;
     for (const tid in S.answers) for (const pid in S.answers[tid]) if (S.answers[tid][pid].ts < cut) {
       delete S.answers[tid][pid]; dropMedia(tid + '|' + pid); ch = true;
@@ -729,6 +769,10 @@
 
   /* ---------- Start ---------- */
   $('ver').textContent = AR.VERSION;
+  const asApp = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  $('wo').textContent = asApp ? 'Geöffnet als App vom Home-Bildschirm.' : 'Geöffnet im Browser.';
+  // Den Browser bitten, die gespeicherten Daten dauerhaft zu behalten
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* egal */ }
   idb.open().then(idb.all.bind(idb)).then(rows => {
     rows.forEach(([k, v]) => { const [r, ...rest] = k.split('|'); if (r === 'v') voices.set(rest.join('|'), v); else if (r === 'i') images.set(rest.join('|'), v); else if (r === S.round) { if (rest[0] === 'img') ansImg.set(rest.slice(1).join('|'), v); else audio.set(rest.join('|'), v); } });
     purge(); drawTasks(); drawLive(); drawAus();

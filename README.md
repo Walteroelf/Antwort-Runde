@@ -43,6 +43,12 @@ Pro Aufgabe gibt es den Haken **„Mehrere Antworten pro Kind erlauben“** (bei
 - Wird ein Kind über „Ist dasselbe Kind wie …“ zusammengeführt, hängen seine Antworten hinten an. Nichts wird überschrieben.
 - Bereits abgeschickte Antworten lassen sich nicht mehr ändern, nur neue hinzufügen.
 
+## Speichern auf dem Lehrer-Gerät
+
+- **Nur ein Fenster speichert.** Öffnest du die Lehrer-Seite noch einmal (neuer Tab, QR-Code erneut gescannt), übernimmt das neue Fenster. Ältere zeigen „In einem anderen Fenster geöffnet“ und speichern nichts mehr. Mit „Hier weiterarbeiten“ holst du ein Fenster zurück, es lädt dann den neuesten Stand.
+- Auf dem iPad haben die **App vom Home-Bildschirm und Safari getrennte Speicher**. Nutze immer denselben Weg. Im Zahnrad steht unten, wie die Seite gerade geöffnet ist.
+- Die App bittet den Browser, die Daten dauerhaft zu behalten, und zeigt eine Meldung, wenn das Speichern nicht klappt. Garantieren kann das kein Browser: Privates Surfen und manche Schulverwaltungen löschen Daten. Sichere wichtige Aufgaben deshalb als Datei.
+
 ## Aufgaben sichern und laden
 
 Im Reiter „Aufgaben“ unten: **Aufgaben sichern** speichert alle Aufgaben mit Texten, Fragen, Antwortarten, Bildern und deinen eigenen Aufnahmen als Datei (`aufgaben-JJJJ-MM-TT.json`). **Aufgaben laden** liest eine solche Datei. Sind schon Aufgaben da, wählst du **Hinzufügen** oder **Ersetzen** (Ersetzen löscht die bisherigen Aufgaben samt Antworten). So lassen sich Aufgaben zu Hause vorbereiten, auf ein anderes Gerät mitnehmen oder sichern, falls der Browser seine Daten löscht. Die Datei enthält keine Antworten, Kinder oder Klarnamen. Sie kann durch Aufnahmen und Bilder einige Megabyte groß werden.
